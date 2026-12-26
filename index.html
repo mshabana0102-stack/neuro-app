@@ -37,6 +37,22 @@ label.check input{min-height:20px;width:20px}
 .login label{text-align:right}
 .login img{width:200px;border-radius:50%;align-self:center}
 #msg{position:fixed;bottom:12px;left:12px;right:12px;max-width:600px;margin:auto;background:#1f1e1d;color:#fff;padding:12px 16px;border-radius:10px;z-index:9;text-align:center}
+.tabs.many{grid-template-columns:repeat(auto-fit,minmax(105px,1fr))}
+.labs{display:grid;grid-template-columns:repeat(auto-fill,minmax(95px,1fr));gap:8px}
+.labs input{width:100%;min-width:0}
+.preview,video{width:100%;border-radius:8px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;font-size:14px}
+th,td{border:1px solid #e3d8c0;padding:4px 10px;text-align:center;white-space:nowrap}
+.pane,.voice{display:flex;flex-direction:column;gap:10px}
+audio{width:100%}
+.chips .red{background:#8e1414;color:#fff}
+.flags{display:flex;gap:6px;flex-wrap:wrap}
+.flags em{font-style:normal;font-size:13px;background:#8e1414;color:#fff;border-radius:6px;padding:2px 8px}
+.flags em.soft{background:#fff;color:#8e1414;border:1px solid #8e1414}
+.plan{display:block;direction:ltr;text-align:left;white-space:pre-wrap;background:#f4f0e8;border-radius:8px;padding:6px 10px;font-size:14px;overflow-wrap:anywhere}
+.plan strong{display:block}
+.plan.today{background:#fbf3dc}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -63,7 +79,8 @@ function h(tag, attrs, ...kids) {
   el.append(...kids.flat().filter(x => x != null && x !== false));
   return el;
 }
-const show = (...nodes) => { app.replaceChildren(...nodes.flat()); window.scrollTo(0, 0); };
+const render = (...nodes) => { app.replaceChildren(...nodes.flat()); window.scrollTo(0, 0); };
+const show = (...nodes) => { if (canLeave()) render(...nodes); };
 let msgTimer;
 function say(text, keep) {
   const m = document.getElementById('msg');
@@ -156,6 +173,7 @@ function passwordScreen() {
 }
 
 async function logout() {
+  if (!canLeave()) return;
   try { await api('logout'); } catch (e) {}
   store.clear(); localStorage.removeItem('user'); loginScreen();
 }
@@ -188,7 +206,11 @@ async function dashboard(reload) {
   const card = p => h('button', { class: 'patient', onclick: () => patientScreen(p) },
     h('b', {}, p.name + (p.phone ? ' · ' + p.phone : '')),
     h('span', {}, [p.age && p.age + ' سنة', p.sex, p.unit, p.bed && 'سرير ' + p.bed, p.outcome].filter(Boolean).join(' · ')),
-    h('span', { class: 'ltr' }, p.dx));
+    h('span', { class: 'ltr' }, p.dx),
+    !p.outcome && h('span', { class: 'flags' },
+      !p.rounded && h('em', {}, 'لم يتم المرور'), !p.handover && h('em', { class: 'soft' }, 'لا يوجد فويس')),
+    !p.outcome && h('span', { class: 'plan' }, h('strong', {}, 'Yesterday plan'), p.planYesterday || '—'),
+    !p.outcome && h('span', { class: 'plan today' }, h('strong', {}, 'Today plan'), p.planToday || '—'));
   show(nav(), h('main', {},
     h('h1', {}, 'الحالات المحجوزة: ' + current.length),
     h('button', { onclick: () => patientScreen(null) }, 'إضافة مريض'),
@@ -199,6 +221,8 @@ async function dashboard(reload) {
       h('span', {}, 'دخول اليوم: ' + patients.filter(p => p.admitted.startsWith(today)).length),
       h('span', {}, 'خروج اليوم: ' + left.length),
       h('span', {}, 'وفيات اليوم: ' + left.filter(p => p.outcome === 'وفاة').length),
+      h('span', { class: 'red' }, 'بدون مرور: ' + current.filter(p => !p.rounded).length),
+      h('span', { class: 'red' }, 'بدون فويس: ' + current.filter(p => !p.handover).length),
       h('button', { class: 'alt', onclick: () => dashboard(true) }, 'تحديث')),
     h('input', { type: 'search', placeholder: 'بحث بالاسم أو التليفون', 'aria-label': 'بحث', value: query, oninput: e => { query = e.target.value; renderList(); } }),
     listBox,
@@ -206,14 +230,221 @@ async function dashboard(reload) {
   renderList();
 }
 
-function patientScreen(p) {
+// ---------- ملف المريض ----------
+let recorder = null, unsent = null;
+const dirty = new Set();
+const recording = () => recorder && recorder.state === 'recording';
+function canLeave() {
+  if (uploading) { say('استنى الرفع يخلص'); return false; }
+  if (!recording() && !unsent && !dirty.size) return true;
+  if (!confirm('فيه تسجيل أو كتابة لسه ما اتحفظتش. تخرج وتضيعها؟')) return false;
+  if (recording()) { recorder.onstop = null; recorder.stream.getTracks().forEach(t => t.stop()); recorder.stop(); }
+  unsent = null; dirty.clear();
+  return true;
+}
+window.onbeforeunload = e => { if (recording() || unsent || uploading || dirty.size) e.preventDefault(); };
+
+const toBase64 = blob => new Promise((ok, no) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1));
+  r.onerror = no;
+  r.readAsDataURL(blob);
+});
+
+function voicePanel(p, kind, title, date, voices, refresh) {
+  const box = h('div', { class: 'voice' });
+  const status = h('div', { role: 'status' });
+  const extra = h('div', { class: 'chips' });
+  const existing = () => voices.find(v => v.kind === kind);
+
+  async function send() {
+    const { blob } = unsent;
+    status.textContent = 'جاري الرفع... لا تقفل الصفحة';
+    try {
+      await api('upload', { id: p.id, kind, type: blob.type.split(';')[0] || 'audio/mp4', data: await toBase64(blob) });
+      unsent = null; say('تم رفع التسجيل'); await refresh();
+    } catch (e) {
+      status.textContent = 'فشل الرفع. التسجيل لسه موجود هنا';
+      const url = URL.createObjectURL(blob);
+      extra.replaceChildren(h('button', { type: 'button', onclick: send }, 'إعادة المحاولة'),
+        h('a', { href: url, download: 'voice-backup' }, 'حفظ نسخة على الجهاز'));
+    }
+  }
+  const replaceOk = () => !existing() || confirm('فيه تسجيل لليوم. الجديد هيحل محله، تكمل؟');
+  const busy = () => (recording() || unsent) && (say('خلص التسجيل الحالي الأول'), true);
+
+  const recBtn = h('button', { type: 'button', onclick: async () => {
+    if (recording() && box.contains(recBtn) && recBtn.textContent === 'إيقاف ورفع') return recorder.stop();
+    if (busy() || !replaceOk()) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const type = ['audio/mp4', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t));
+      const rec = recorder = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 32000 });
+      const chunks = [];
+      let seconds = 0, wake = null;
+      const tick = setInterval(() => {
+        if (rec.state !== 'recording') return clearInterval(tick);
+        seconds++;
+        status.textContent = 'جاري التسجيل ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') + ' (خلي الشاشة مفتوحة)';
+        if (seconds >= 900) rec.stop();
+      }, 1000);
+      rec.ondataavailable = e => chunks.push(e.data);
+      rec.onstop = () => {
+        clearInterval(tick);
+        stream.getTracks().forEach(t => t.stop());
+        if (wake) wake.release().catch(() => {});
+        recBtn.textContent = 'بدء التسجيل';
+        unsent = { blob: new Blob(chunks, { type: rec.mimeType || type || 'audio/mp4' }) };
+        send();
+      };
+      rec.start(1000);
+      recBtn.textContent = 'إيقاف ورفع';
+      status.textContent = 'جاري التسجيل...';
+      if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen').catch(() => null);
+    } catch (e) { say('تعذر تشغيل الميكروفون. اسمح للمتصفح باستخدامه'); }
+  } }, 'بدء التسجيل');
+
+  const file = h('input', { type: 'file', accept: 'audio/*', onchange: () => {
+    const f = file.files[0];
+    if (!f) return;
+    if (f.size > 30 * 1048576) return say('الملف أكبر من 30 ميجا');
+    if (!busy() && replaceOk()) { unsent = { blob: f }; send(); }
+    file.value = '';
+  } });
+
+  const rowsFor = voices.filter(v => v.kind === kind).map(v => {
+    const row = h('div', { class: 'chips' });
+    const play = h('button', { type: 'button', class: 'alt', onclick: async () => {
+      const r = await api('audio', { id: v.id });
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(r.data), c => c.charCodeAt(0))], { type: r.type }));
+      play.replaceWith(h('audio', { controls: true, src: url }), h('a', { href: url, download: r.name }, 'تحميل'));
+    } }, 'استماع / تحميل');
+    row.append(h('b', {}, v.by + ' · ' + new Date(Number(v.at)).toLocaleTimeString('ar-EG')), play);
+    return row;
+  });
+
+  box.append(h('h1', {}, title), ...rowsFor);
+  if (!rowsFor.length) box.append(h('div', {}, 'لا يوجد تسجيل'));
+  if (date === today) box.append(recBtn, h('label', {}, 'أو ارفع تسجيل من الجهاز', file));
+  box.append(status, extra);
+  return box;
+}
+
+// ---------- الملفات ----------
+let uploading = false;
+const b64bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+// تصغير الصور قبل الرفع، ولو المتصفح مش فاهم الصيغة بترفع زي ما هي
+async function shrink(file) {
+  if (!file.type.startsWith('image/')) return file;
+  try {
+    const img = await createImageBitmap(file);
+    const scale = Math.min(1, 2400 / Math.max(img.width, img.height));
+    const c = h('canvas', { width: Math.round(img.width * scale), height: Math.round(img.height * scale) });
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.85));
+    return blob && blob.size < file.size ? new File([blob], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' }) : file;
+  } catch (e) { return file; }
+}
+const duration = file => new Promise(ok => {
+  const v = document.createElement('video');
+  v.preload = 'metadata';
+  v.onloadedmetadata = () => ok(v.duration);
+  v.onerror = () => ok(0);
+  v.src = URL.createObjectURL(file);
+  setTimeout(() => ok(0), 5000);
+});
+
+async function sendFile(p, kind, original, title, status) {
+  if (!/^(image|video)\//.test(original.type)) throw new Error('الملف لازم يكون صورة أو فيديو');
+  if (original.type.startsWith('video/') && await duration(original) > 100) throw new Error('الفيديو أطول من دقيقة ونصف');
+  const file = await shrink(original);
+  if (file.size > 250 * 1048576) throw new Error('الملف أكبر من 250 ميجا. صور بجودة 720p');
+  const start = await api('fileStart', { id: p.id, kind, title, name: file.name, type: file.type, size: file.size });
+  for (let offset = 0; offset < file.size; offset += start.part) {
+    status.textContent = 'جاري رفع ' + original.name + ' ... ' + Math.round(offset * 100 / file.size) + '% (لا تقفل الصفحة)';
+    const chunk = { upload: start.upload, offset, data: await toBase64(file.slice(offset, offset + start.part)) };
+    try { await api('fileChunk', chunk); } catch (e) { await api('fileChunk', chunk); }
+  }
+}
+
+function uploader(p, kind, label, accept, refresh, titleInput) {
+  const status = h('div', { role: 'status' });
+  const input = h('input', { type: 'file', accept, multiple: true, onchange: async () => {
+    const files = [...input.files];
+    if (!files.length) return;
+    if (uploading) return say('استنى الرفع الحالي يخلص');
+    uploading = true; input.disabled = true;
+    const failed = [];
+    for (const f of files) {
+      try { await sendFile(p, kind, f, titleInput ? titleInput.value : '', status); }
+      catch (e) { failed.push(f.name + ': ' + e.message); }
+    }
+    uploading = false; input.disabled = false; input.value = '';
+    status.textContent = '';
+    await refresh();
+    say(failed.length ? 'ما اترفعش: ' + failed.join(' | ') : 'تم الرفع', failed.length > 0);
+  } });
+  return [h('label', {}, label, input), status];
+}
+
+function fileRow(f, refresh) {
+  const box = h('div', { class: 'chips' });
+  const view = h('button', { type: 'button', class: 'alt', onclick: async () => {
+    view.disabled = true;
+    try {
+      const parts = [];
+      let offset = 0, size = 1;
+      while (offset < size) {
+        const r = await api('fileGet', { id: f.id, offset });
+        parts.push(b64bytes(r.data)); offset = r.next; size = r.size;
+        view.textContent = 'جاري التحميل ' + Math.round(offset * 100 / size) + '%';
+      }
+      const url = URL.createObjectURL(new Blob(parts, { type: f.type }));
+      const media = f.type.startsWith('video/') ? h('video', { controls: true, playsinline: true, src: url }) : h('img', { src: url, alt: f.title || f.name, class: 'preview' });
+      view.replaceWith(h('a', { href: url, download: f.name }, 'تحميل على الجهاز'), media);
+    } catch (e) { view.disabled = false; view.textContent = 'عرض / تحميل'; }
+  } }, 'عرض / تحميل');
+  const del = h('button', { type: 'button', class: 'alt', onclick: async () => {
+    if (!confirm('تمسح الملف ده؟')) return;
+    await api('fileDelete', { id: f.id }); await refresh();
+  } }, 'مسح');
+  box.append(h('b', {}, [f.title, f.date, f.by, f.type.startsWith('video/') ? 'فيديو' : 'صورة', (Number(f.size) / 1048576).toFixed(1) + ' MB'].filter(Boolean).join(' · ')), view, del);
+  return box;
+}
+
+const LABS = ['Hb','TLC','PLT','Na','K','Urea','Creatinine','RBS','HbA1c','PT','INR','PTT','ALT','AST','CRP','LDL'];
+
+function labsForm(p, date, r) {
+  let data = r.labs || {};
+  const f = form(async d => {
+    const saved = await api('saveLabs', { id: p.id, date, updatedAt: data.updatedAt, labs: d });
+    data = saved.labs; dirty.delete('labs'); say('تم حفظ التحاليل');
+  }, { class: 'card', oninput: () => dirty.add('labs') },
+    h('h1', {}, 'تحاليل ' + date),
+    data.updatedBy && h('div', {}, 'آخر تعديل: ' + data.updatedBy),
+    h('div', { class: 'labs', dir: 'ltr' }, LABS.map(n => field(n, n, data[n], 'text', { inputmode: 'decimal' }))),
+    h('label', {}, 'تحاليل أخرى', h('textarea', { name: 'other', rows: 3, dir: 'auto' }, data.other || '')),
+    h('button', { type: 'submit' }, 'حفظ التحاليل'));
+  return f;
+}
+
+function labTable(history) {
+  if (!history.length) return null;
+  const used = LABS.concat('other').filter(n => history.some(x => x[n]));
+  return h('div', { class: 'card' }, h('h1', {}, 'مقارنة آخر الأيام'),
+    h('div', { class: 'scroll', dir: 'ltr' }, h('table', {},
+      h('tr', {}, h('th', {}, ''), history.map(x => h('th', {}, x.date.slice(5)))),
+      used.map(n => h('tr', {}, h('th', {}, n), history.map(x => h('td', {}, x[n] || '')))))));
+}
+
+function patientScreen(p, tabName) {
+  if (!canLeave()) return;
   const v = p || { category: tab };
   const history = h('div', { class: 'card', hidden: !p });
-  show(nav(), h('main', {},
-    h('h1', {}, p ? p.name : 'مريض جديد'),
-    p && h('div', {}, 'آخر تعديل: ' + p.updatedBy + ' · ' + new Date(Number(p.updatedAt)).toLocaleString('ar-EG')),
-    form(async d => {
+  const dataPane = h('div', { class: 'pane' }, form(async d => {
       if (d.outcome && !(p && p.outcome) && !confirm('تأكيد خروج المريض: ' + d.outcome + '؟')) return;
+      if ((recording() || unsent || uploading || dirty.size) && !canLeave()) return;
       await api('save', { patient: { ...d, id: p && p.id, updatedAt: p && p.updatedAt } });
       if (!d.outcome) tab = d.category;
       await dashboard(true); say('تم الحفظ');
@@ -239,10 +470,86 @@ function patientScreen(p) {
         select('النتيجة', 'outcome', v.outcome || '', [['', 'لسه محجوز'], ...OUTCOMES.map(o => [o, o])]),
         field('تاريخ ووقت الخروج', 'discharged', v.discharged, 'datetime-local')),
       h('label', {}, 'Discharge summary', h('textarea', { name: 'summary', rows: 4, class: 'ltr' }, v.summary || '')),
-      h('button', { type: 'submit' }, 'حفظ'),
-      h('button', { type: 'button', class: 'alt', onclick: () => dashboard(false) }, 'رجوع من غير حفظ')),
-    history));
-  if (p) api('history', { id: p.id }).then(r => history.replaceChildren(
+      h('button', { type: 'submit' }, 'حفظ البيانات')), history);
+
+  const head = [nav(), h('h1', {}, p ? p.name : 'مريض جديد')];
+  if (!p) return render(head[0], h('main', {}, head[1], dataPane));
+
+  const voicePane = h('div', { class: 'pane' });
+  const dayPane = h('div', { class: 'pane' });
+  const labsPane = h('div', { class: 'pane' });
+  const imagePane = h('div', { class: 'pane' });
+  const panes = { voice: voicePane, day: dayPane, labs: labsPane, image: imagePane, data: dataPane };
+  const buttons = [['voice', 'فويس التسليم'], ['day', 'Progress والمرور والخطة'], ['labs', 'التحاليل'], ['image', 'الأشعة'], ['data', 'البيانات']]
+    .map(([k, t]) => h('button', { type: 'button', 'data-tab': k, onclick: () => open(k) }, t));
+  function open(k) {
+    Object.entries(panes).forEach(([n, el]) => el.hidden = n !== k);
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tab === k)));
+  }
+  let date = today;
+  const picker = h('input', { type: 'date', value: date, max: today, onchange: () => {
+    if (!picker.value || !canLeave()) return picker.value = date;
+    date = picker.value; loadDay().catch(() => {});
+  } });
+
+  // تحديث قوايم الملفات بس، من غير ما نمسح الكلام المكتوب
+  const labFiles = h('div', { class: 'card' }), imageFiles = h('div', { class: 'card' });
+  function drawFiles(files) {
+    const list = (box, kind, title) => {
+      const items = files.filter(x => x.kind === kind).sort((a, b) => Number(b.at) - Number(a.at));
+      box.replaceChildren(h('h1', {}, title), ...items.map(x => fileRow(x, loadFiles)));
+      if (!items.length) box.append(h('div', {}, 'لا توجد ملفات'));
+    };
+    list(labFiles, 'lab', 'صور تحاليل ' + date);
+    list(imageFiles, 'image', 'ملفات الأشعة');
+  }
+  async function loadFiles() { drawFiles((await api('day', { id: p.id, date })).files); }
+
+  async function loadDay(voicesOnly) {
+    const r = await api('day', { id: p.id, date });
+    const roundBox = h('div', {}, voicePanel(p, 'round', 'فويس مرور الاستشاري', date, r.voices, () => loadDay(true)));
+    voicePane.replaceChildren(h('div', { class: 'card' },
+      voicePanel(p, 'handover', 'فويس تسليم المريض', date, r.voices, () => loadDay(true))));
+    if (voicesOnly) { dayPane.querySelector('.roundslot').replaceChildren(roundBox); return; }
+    let note = r.note || {};
+    const area = (label, name, rows = 4) => h('label', {}, label, h('textarea', { name, rows, dir: 'auto' }, note[name] || ''));
+    const who = h('div', {}, note.updatedBy ? 'آخر تعديل: ' + note.updatedBy + (note.roundBy ? ' · كتب المرور: ' + note.roundBy : '') : '');
+    const f = form(async d => {
+      const saved = await api('saveDay', { id: p.id, date, updatedAt: note.updatedAt, note: d });
+      note = saved.note; dirty.delete('day');
+      who.textContent = 'آخر تعديل: ' + note.updatedBy + (note.roundBy ? ' · كتب المرور: ' + note.roundBy : '');
+      say('تم الحفظ');
+    }, { class: 'card', oninput: () => dirty.add('day') },
+      who,
+      area('Daily progress', 'progress', 5),
+      area('مرور الاستشاري', 'round', 5),
+      h('h1', {}, 'الخطة العلاجية'),
+      r.previous && h('button', { type: 'button', class: 'alt', onclick: () => {
+        const names = ['meds', 'invest', 'consults', 'tasks'];
+        if (names.some(n => f.elements[n].value) && !confirm('تستبدل المكتوب بخطة ' + r.previous.date + '؟')) return;
+        names.forEach(n => f.elements[n].value = r.previous[n]); dirty.add('day');
+      } }, 'انسخ خطة ' + r.previous.date),
+      area('Medications and doses', 'meds'), area('Investigations', 'invest'),
+      area('Consultations', 'consults'), area('Tasks', 'tasks'),
+      h('button', { type: 'submit' }, 'حفظ اليوم'));
+    dayPane.replaceChildren(f, h('div', { class: 'card roundslot' }, roundBox));
+
+    labsPane.replaceChildren(labsForm(p, date, r),
+      date === today ? h('div', { class: 'card' }, uploader(p, 'lab', 'رفع صور تحاليل النهارده', 'image/*', loadFiles)) : '',
+      labFiles, labTable(r.labHistory) || '');
+    const title = h('input', { type: 'text', placeholder: 'مثلًا CT brain', maxlength: 100, dir: 'auto' });
+    imagePane.replaceChildren(h('div', { class: 'card' }, h('label', {}, 'اسم الأشعة', title),
+      uploader(p, 'image', 'رفع صور أو فيديو (الفيديو حتى دقيقة ونصف)', 'image/*,video/*', loadFiles, title)), imageFiles);
+    drawFiles(r.files);
+  }
+
+  render(head[0], h('main', {}, head[1],
+    h('label', {}, 'اليوم المعروض', picker),
+    h('div', { class: 'tabs many' }, buttons),
+    voicePane, dayPane, labsPane, imagePane, dataPane));
+  open(tabName || 'voice');
+  loadDay().catch(() => {});
+  api('history', { id: p.id }).then(r => history.replaceChildren(
     h('h1', {}, 'تنقلات المريض'),
     ...r.transfers.map(t => h('div', {}, [new Date(Number(t.at)).toLocaleString('ar-EG'), PLACES[t.category], t.unit, t.bed && 'سرير ' + t.bed, t.by].filter(Boolean).join(' · ')))
   )).catch(() => {});
