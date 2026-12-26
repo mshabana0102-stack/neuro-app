@@ -37,6 +37,16 @@ label.check input{min-height:20px;width:20px}
 .login label{text-align:right}
 .login img{width:200px;border-radius:50%;align-self:center}
 #msg{position:fixed;bottom:12px;left:12px;right:12px;max-width:600px;margin:auto;background:#1f1e1d;color:#fff;padding:12px 16px;border-radius:10px;z-index:9;text-align:center}
+.tabs.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.pane,.voice{display:flex;flex-direction:column;gap:10px}
+audio{width:100%}
+.chips .red{background:#8e1414;color:#fff}
+.flags{display:flex;gap:6px;flex-wrap:wrap}
+.flags em{font-style:normal;font-size:13px;background:#8e1414;color:#fff;border-radius:6px;padding:2px 8px}
+.flags em.soft{background:#fff;color:#8e1414;border:1px solid #8e1414}
+.plan{display:block;direction:ltr;text-align:left;white-space:pre-wrap;background:#f4f0e8;border-radius:8px;padding:6px 10px;font-size:14px;overflow-wrap:anywhere}
+.plan strong{display:block}
+.plan.today{background:#fbf3dc}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -63,7 +73,8 @@ function h(tag, attrs, ...kids) {
   el.append(...kids.flat().filter(x => x != null && x !== false));
   return el;
 }
-const show = (...nodes) => { app.replaceChildren(...nodes.flat()); window.scrollTo(0, 0); };
+const render = (...nodes) => { app.replaceChildren(...nodes.flat()); window.scrollTo(0, 0); };
+const show = (...nodes) => { if (canLeave()) render(...nodes); };
 let msgTimer;
 function say(text, keep) {
   const m = document.getElementById('msg');
@@ -156,6 +167,7 @@ function passwordScreen() {
 }
 
 async function logout() {
+  if (!canLeave()) return;
   try { await api('logout'); } catch (e) {}
   store.clear(); localStorage.removeItem('user'); loginScreen();
 }
@@ -188,7 +200,11 @@ async function dashboard(reload) {
   const card = p => h('button', { class: 'patient', onclick: () => patientScreen(p) },
     h('b', {}, p.name + (p.phone ? ' · ' + p.phone : '')),
     h('span', {}, [p.age && p.age + ' سنة', p.sex, p.unit, p.bed && 'سرير ' + p.bed, p.outcome].filter(Boolean).join(' · ')),
-    h('span', { class: 'ltr' }, p.dx));
+    h('span', { class: 'ltr' }, p.dx),
+    !p.outcome && h('span', { class: 'flags' },
+      !p.rounded && h('em', {}, 'لم يتم المرور'), !p.handover && h('em', { class: 'soft' }, 'لا يوجد فويس')),
+    !p.outcome && h('span', { class: 'plan' }, h('strong', {}, 'Yesterday plan'), p.planYesterday || '—'),
+    !p.outcome && h('span', { class: 'plan today' }, h('strong', {}, 'Today plan'), p.planToday || '—'));
   show(nav(), h('main', {},
     h('h1', {}, 'الحالات المحجوزة: ' + current.length),
     h('button', { onclick: () => patientScreen(null) }, 'إضافة مريض'),
@@ -199,6 +215,8 @@ async function dashboard(reload) {
       h('span', {}, 'دخول اليوم: ' + patients.filter(p => p.admitted.startsWith(today)).length),
       h('span', {}, 'خروج اليوم: ' + left.length),
       h('span', {}, 'وفيات اليوم: ' + left.filter(p => p.outcome === 'وفاة').length),
+      h('span', { class: 'red' }, 'بدون مرور: ' + current.filter(p => !p.rounded).length),
+      h('span', { class: 'red' }, 'بدون فويس: ' + current.filter(p => !p.handover).length),
       h('button', { class: 'alt', onclick: () => dashboard(true) }, 'تحديث')),
     h('input', { type: 'search', placeholder: 'بحث بالاسم أو التليفون', 'aria-label': 'بحث', value: query, oninput: e => { query = e.target.value; renderList(); } }),
     listBox,
@@ -206,14 +224,111 @@ async function dashboard(reload) {
   renderList();
 }
 
-function patientScreen(p) {
+// ---------- ملف المريض ----------
+let recorder = null, unsent = null, dirty = false;
+const recording = () => recorder && recorder.state === 'recording';
+function canLeave() {
+  if (!recording() && !unsent && !dirty) return true;
+  if (!confirm('فيه تسجيل أو كتابة لسه ما اتحفظتش. تخرج وتضيعها؟')) return false;
+  if (recording()) { recorder.onstop = null; recorder.stream.getTracks().forEach(t => t.stop()); recorder.stop(); }
+  unsent = null; dirty = false;
+  return true;
+}
+window.onbeforeunload = e => { if (recording() || unsent || dirty) e.preventDefault(); };
+
+const toBase64 = blob => new Promise((ok, no) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1));
+  r.onerror = no;
+  r.readAsDataURL(blob);
+});
+
+function voicePanel(p, kind, title, date, voices, refresh) {
+  const box = h('div', { class: 'voice' });
+  const status = h('div', { role: 'status' });
+  const extra = h('div', { class: 'chips' });
+  const existing = () => voices.find(v => v.kind === kind);
+
+  async function send() {
+    const { blob } = unsent;
+    status.textContent = 'جاري الرفع... لا تقفل الصفحة';
+    try {
+      await api('upload', { id: p.id, kind, type: blob.type.split(';')[0] || 'audio/mp4', data: await toBase64(blob) });
+      unsent = null; say('تم رفع التسجيل'); await refresh();
+    } catch (e) {
+      status.textContent = 'فشل الرفع. التسجيل لسه موجود هنا';
+      const url = URL.createObjectURL(blob);
+      extra.replaceChildren(h('button', { type: 'button', onclick: send }, 'إعادة المحاولة'),
+        h('a', { href: url, download: 'voice-backup' }, 'حفظ نسخة على الجهاز'));
+    }
+  }
+  const replaceOk = () => !existing() || confirm('فيه تسجيل لليوم. الجديد هيحل محله، تكمل؟');
+  const busy = () => (recording() || unsent) && (say('خلص التسجيل الحالي الأول'), true);
+
+  const recBtn = h('button', { type: 'button', onclick: async () => {
+    if (recording() && box.contains(recBtn) && recBtn.textContent === 'إيقاف ورفع') return recorder.stop();
+    if (busy() || !replaceOk()) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const type = ['audio/mp4', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t));
+      const rec = recorder = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 32000 });
+      const chunks = [];
+      let seconds = 0, wake = null;
+      const tick = setInterval(() => {
+        if (rec.state !== 'recording') return clearInterval(tick);
+        seconds++;
+        status.textContent = 'جاري التسجيل ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') + ' (خلي الشاشة مفتوحة)';
+        if (seconds >= 900) rec.stop();
+      }, 1000);
+      rec.ondataavailable = e => chunks.push(e.data);
+      rec.onstop = () => {
+        clearInterval(tick);
+        stream.getTracks().forEach(t => t.stop());
+        if (wake) wake.release().catch(() => {});
+        recBtn.textContent = 'بدء التسجيل';
+        unsent = { blob: new Blob(chunks, { type: rec.mimeType || type || 'audio/mp4' }) };
+        send();
+      };
+      rec.start(1000);
+      recBtn.textContent = 'إيقاف ورفع';
+      status.textContent = 'جاري التسجيل...';
+      if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen').catch(() => null);
+    } catch (e) { say('تعذر تشغيل الميكروفون. اسمح للمتصفح باستخدامه'); }
+  } }, 'بدء التسجيل');
+
+  const file = h('input', { type: 'file', accept: 'audio/*', onchange: () => {
+    const f = file.files[0];
+    if (!f) return;
+    if (f.size > 30 * 1048576) return say('الملف أكبر من 30 ميجا');
+    if (!busy() && replaceOk()) { unsent = { blob: f }; send(); }
+    file.value = '';
+  } });
+
+  const rowsFor = voices.filter(v => v.kind === kind).map(v => {
+    const row = h('div', { class: 'chips' });
+    const play = h('button', { type: 'button', class: 'alt', onclick: async () => {
+      const r = await api('audio', { id: v.id });
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(r.data), c => c.charCodeAt(0))], { type: r.type }));
+      play.replaceWith(h('audio', { controls: true, src: url }), h('a', { href: url, download: r.name }, 'تحميل'));
+    } }, 'استماع / تحميل');
+    row.append(h('b', {}, v.by + ' · ' + new Date(Number(v.at)).toLocaleTimeString('ar-EG')), play);
+    return row;
+  });
+
+  box.append(h('h1', {}, title), ...rowsFor);
+  if (!rowsFor.length) box.append(h('div', {}, 'لا يوجد تسجيل'));
+  if (date === today) box.append(recBtn, h('label', {}, 'أو ارفع تسجيل من الجهاز', file));
+  box.append(status, extra);
+  return box;
+}
+
+function patientScreen(p, tabName) {
+  if (!canLeave()) return;
   const v = p || { category: tab };
   const history = h('div', { class: 'card', hidden: !p });
-  show(nav(), h('main', {},
-    h('h1', {}, p ? p.name : 'مريض جديد'),
-    p && h('div', {}, 'آخر تعديل: ' + p.updatedBy + ' · ' + new Date(Number(p.updatedAt)).toLocaleString('ar-EG')),
-    form(async d => {
+  const dataPane = h('div', { class: 'pane' }, form(async d => {
       if (d.outcome && !(p && p.outcome) && !confirm('تأكيد خروج المريض: ' + d.outcome + '؟')) return;
+      if ((recording() || unsent || dirty) && !canLeave()) return;
       await api('save', { patient: { ...d, id: p && p.id, updatedAt: p && p.updatedAt } });
       if (!d.outcome) tab = d.category;
       await dashboard(true); say('تم الحفظ');
@@ -239,10 +354,63 @@ function patientScreen(p) {
         select('النتيجة', 'outcome', v.outcome || '', [['', 'لسه محجوز'], ...OUTCOMES.map(o => [o, o])]),
         field('تاريخ ووقت الخروج', 'discharged', v.discharged, 'datetime-local')),
       h('label', {}, 'Discharge summary', h('textarea', { name: 'summary', rows: 4, class: 'ltr' }, v.summary || '')),
-      h('button', { type: 'submit' }, 'حفظ'),
-      h('button', { type: 'button', class: 'alt', onclick: () => dashboard(false) }, 'رجوع من غير حفظ')),
-    history));
-  if (p) api('history', { id: p.id }).then(r => history.replaceChildren(
+      h('button', { type: 'submit' }, 'حفظ البيانات')), history);
+
+  const head = [nav(), h('h1', {}, p ? p.name : 'مريض جديد')];
+  if (!p) return render(head[0], h('main', {}, head[1], dataPane));
+
+  const voicePane = h('div', { class: 'pane' });
+  const dayPane = h('div', { class: 'pane' });
+  const panes = { voice: voicePane, day: dayPane, data: dataPane };
+  const buttons = [['voice', 'فويس التسليم'], ['day', 'Progress والمرور والخطة'], ['data', 'البيانات']]
+    .map(([k, t]) => h('button', { type: 'button', 'data-tab': k, onclick: () => open(k) }, t));
+  function open(k) {
+    Object.entries(panes).forEach(([n, el]) => el.hidden = n !== k);
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tab === k)));
+  }
+  let date = today;
+  const picker = h('input', { type: 'date', value: date, max: today, onchange: () => {
+    if (!picker.value || !canLeave()) return picker.value = date;
+    date = picker.value; loadDay().catch(() => {});
+  } });
+
+  async function loadDay(voicesOnly) {
+    const r = await api('day', { id: p.id, date });
+    const roundBox = h('div', {}, voicePanel(p, 'round', 'فويس مرور الاستشاري', date, r.voices, () => loadDay(true)));
+    voicePane.replaceChildren(h('div', { class: 'card' },
+      voicePanel(p, 'handover', 'فويس تسليم المريض', date, r.voices, () => loadDay(true))));
+    if (voicesOnly) { dayPane.querySelector('.roundslot').replaceChildren(roundBox); return; }
+    let note = r.note || {};
+    const area = (label, name, rows = 4) => h('label', {}, label, h('textarea', { name, rows, dir: 'auto' }, note[name] || ''));
+    const who = h('div', {}, note.updatedBy ? 'آخر تعديل: ' + note.updatedBy + (note.roundBy ? ' · كتب المرور: ' + note.roundBy : '') : '');
+    const f = form(async d => {
+      const saved = await api('saveDay', { id: p.id, date, updatedAt: note.updatedAt, note: d });
+      note = saved.note; dirty = false;
+      who.textContent = 'آخر تعديل: ' + note.updatedBy + (note.roundBy ? ' · كتب المرور: ' + note.roundBy : '');
+      say('تم الحفظ');
+    }, { class: 'card', oninput: () => dirty = true },
+      who,
+      area('Daily progress', 'progress', 5),
+      area('مرور الاستشاري', 'round', 5),
+      h('h1', {}, 'الخطة العلاجية'),
+      r.previous && h('button', { type: 'button', class: 'alt', onclick: () => {
+        const names = ['meds', 'invest', 'consults', 'tasks'];
+        if (names.some(n => f.elements[n].value) && !confirm('تستبدل المكتوب بخطة ' + r.previous.date + '؟')) return;
+        names.forEach(n => f.elements[n].value = r.previous[n]); dirty = true;
+      } }, 'انسخ خطة ' + r.previous.date),
+      area('Medications and doses', 'meds'), area('Investigations', 'invest'),
+      area('Consultations', 'consults'), area('Tasks', 'tasks'),
+      h('button', { type: 'submit' }, 'حفظ اليوم'));
+    dayPane.replaceChildren(f, h('div', { class: 'card roundslot' }, roundBox));
+  }
+
+  render(head[0], h('main', {}, head[1],
+    h('label', {}, 'اليوم المعروض', picker),
+    h('div', { class: 'tabs three' }, buttons),
+    voicePane, dayPane, dataPane));
+  open(tabName || 'voice');
+  loadDay().catch(() => {});
+  api('history', { id: p.id }).then(r => history.replaceChildren(
     h('h1', {}, 'تنقلات المريض'),
     ...r.transfers.map(t => h('div', {}, [new Date(Number(t.at)).toLocaleString('ar-EG'), PLACES[t.category], t.unit, t.bed && 'سرير ' + t.bed, t.by].filter(Boolean).join(' · ')))
   )).catch(() => {});
